@@ -1,0 +1,74 @@
+name: VisualCI
+
+# Runs the openpdf-core tests with VISUALCI_OUT set, so openpdf-core/src/test/java/org/openpdf/visualci/VisualCiCapture.java saves every PDF a test builds in
+# memory, and sends the first pages of each to VisualCI, which shows the PDFs a pull request changes for review.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visualci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pdfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+      - name: Run the openpdf-core tests and save the PDFs they build
+        run: ./mvnw -B -pl openpdf-core -am test -Dmaven.test.failure.ignore=true
+        env:
+          VISUALCI_OUT: ${{ github.workspace }}/visualci-out
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Keep the first four pages of each PDF
+        run: |
+          pip install -q pypdf
+          python3 - visualci-out <<'PY'
+          import pathlib, sys
+          from pypdf import PdfReader, PdfWriter
+          root = pathlib.Path(sys.argv[1])
+          kept = 0
+          for f in sorted(root.rglob('*.pdf')):
+              if b'/Adobe.PubSec' in f.read_bytes():
+                  # Certificate-encrypted: only the recipient's key opens it, so it goes as it
+                  # is, and VisualCI compares its structure (each run encrypts with a new key)
+                  kept += 1
+                  continue
+              try:
+                  r = PdfReader(f)
+                  if r.is_encrypted:
+                      r.decrypt('')
+                  if len(r.pages) == 0:
+                      raise ValueError('no pages')
+                  if r.is_encrypted or len(r.pages) > 4:
+                      w = PdfWriter()
+                      for p in r.pages[:4]:
+                          w.add_page(p)
+                      with open(f, 'wb') as out:
+                          w.write(out)
+                  kept += 1
+              except Exception as e:
+                  print(f'skipped {f}: {e}')
+                  f.unlink()
+          print(f'{kept} PDFs')
+          PY
+      - uses: DocSpring/visualci/clients/github-action@v0.2.44
+        if: ${{ !cancelled() }}
+        with:
+          token: ${{ secrets.VISUALCI_TOKEN }}
+          upload: visualci-out
